@@ -1341,3 +1341,459 @@ def test_patch_score_preserves_and_returns_created_at(client):
 pytest tests/test_scores.py
 
 ```**
+**RankVault** loyihasida `docker compose run` orqali alohida `rankvault_test` bazasiga ulanib `pytest` (va `pytest-cov` / `ruff`) ishga tushirish buyruqlari hamda kerakli sozlamalar tartibi.
+
+---
+
+### 1. Test muhiti sozlamalari (`tests/conftest.py` va `docker-compose.yml`)
+
+`TEST_DATABASE_URL` orqali test bazasi (`rankvault_test`) aniq ko‘rsatiladi, shunda testlar asosiy `rankvault` bazasiga tegmaydi:
+
+```python
+# tests/conftest.py
+import os
+import pytest
+from flask_migrate import upgrade
+from app import create_app
+from app.models import db
+
+
+@pytest.fixture(scope="session")
+def app():
+    test_db_url = os.getenv(
+        "TEST_DATABASE_URL",
+        "postgresql+psycopg://rankvault:rankvault_secret@db:5432/rankvault_test",
+    )
+    app = create_app(
+        {
+            "TESTING": True,
+            "SQLALCHEMY_DATABASE_URI": test_db_url,
+        }
+    )
+    with app.app_context():
+        upgrade()
+    yield app
+
+```
+
+`docker-compose.yml` da `api` servisi `TEST_DATABASE_URL` o‘zgaruvchisiga ega bo‘lishi kerak:
+
+```yaml
+    environment:
+      FLASK_ENV: testing
+      FLASK_APP: "app:create_app()"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rankvault}:${POSTGRES_PASSWORD:-rankvault_secret}@db:5432/${POSTGRES_DB:-rankvault}
+      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rankvault}:${POSTGRES_PASSWORD:-rankvault_secret}@db:5432/${POSTGRES_TEST_DB:-rankvault_test}
+
+```
+
+---
+
+### 2. `docker compose run` orqali `pytest` ishga tushirish buyrug‘i
+
+`--rm` test tugagach vaqtinchalik konteynerni o‘chiradi, `--no-deps` esa `db` servisi `service_healthy` holatiga kelganidan so‘ng ortiqcha servislarni qayta ishga tushirmaydi:
+
+```bash
+# 1. PostgreSQL (db) servisini tayyor holatda ko'tarish
+docker compose up -d --wait db
+
+# 2. rankvault_test bazasida pytest ni ishga tushirish
+docker compose run --rm --no-deps \
+  -e FLASK_ENV=testing \
+  -e SQLALCHEMY_DATABASE_URI="postgresql+psycopg://rankvault:rankvault_secret@db:5432/rankvault_test" \
+  api pytest
+
+```
+
+Agar `pytest` va `pytest-cov` faqat `requirements-dev.txt` da bo‘lsa va image’da o‘rnatilmagan bo‘lsa, `requirements-dev.txt` ni alohida `test` servisi yoki `Dockerfile` target’i (`test`) orqali kiritish qulay.
+
+---
+
+### 3. Alohida `test` servisi bilan soddalashtirilgan usul (`docker-compose.yml`)
+
+Har safar `-e` bayroqlarini yozmaslik uchun `docker-compose.yml` ga `profiles: ["test"]` bilan `test` servisini qo‘shish mumkin:
+
+```yaml
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["test"]
+    environment:
+      FLASK_ENV: testing
+      FLASK_APP: "app:create_app()"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rankvault}:${POSTGRES_PASSWORD:-rankvault_secret}@db:5432/${POSTGRES_TEST_DB:-rankvault_test}
+      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rankvault}:${POSTGRES_PASSWORD:-rankvault_secret}@db:5432/${POSTGRES_TEST_DB:-rankvault_test}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["pytest"]
+
+```
+
+Ishga tushirish:
+
+```bash
+docker compose run --rm test
+
+```**RankVault** `Dockerfile` faylini uch bosqichga (`builder`, `runtime`, `test`) bo‘lish va `pytest`, `pytest-cov`, `ruff` kabi ishlab chiqish/test vositalarini faqat `test` bosqichiga o‘rnatish tartibi.
+
+---
+
+### 1. Uch bosqichli `Dockerfile` (`builder`, `runtime`, `test`)
+
+* **`builder`:** faqat production bog‘liqliklarini (`requirements.txt` + `gunicorn`) alohida virtual muhitga (`/opt/venv`) o‘rnatadi.
+* **`runtime`:** eng kichik production image; `pytest` yoki `ruff` kiritilmaydi, `non-root` (`rankvault`) foydalanuvchi va Gunicorn bilan ishlaydi.
+* **`test`:** `runtime` ustiga quriladi, test/lint vositalarini (`requirements-dev.txt` yoki `pytest pytest-cov ruff`) o‘rnatadi va `tests/` katalogini qo‘shadi.
+
+```dockerfile
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+COPY requirements.txt .
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt gunicorn
+
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    FLASK_ENV=production \
+    FLASK_APP="app:create_app()" \
+    PORT=8000 \
+    GUNICORN_WORKERS=2 \
+    GUNICORN_THREADS=4 \
+    GUNICORN_TIMEOUT=30
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 rankvault \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin rankvault
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=rankvault:rankvault app ./app
+COPY --chown=rankvault:rankvault migrations ./migrations
+
+USER rankvault
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
+
+CMD ["sh", "-c", "flask --app 'app:create_app()' db upgrade && exec gunicorn --bind 0.0.0.0:${PORT} --workers ${GUNICORN_WORKERS} --threads ${GUNICORN_THREADS} --timeout ${GUNICORN_TIMEOUT} --access-logfile - --error-logfile - 'app:create_app()'"]
+
+
+FROM runtime AS test
+
+USER root
+
+COPY requirements-dev.txt ./requirements-dev.txt
+RUN /opt/venv/bin/pip install --no-cache-dir -r requirements-dev.txt \
+    && rm -f ./requirements-dev.txt
+
+COPY --chown=rankvault:rankvault tests ./tests
+COPY --chown=rankvault:rankvault pytest.ini pyproject.toml ./
+
+USER rankvault
+
+CMD ["pytest"]
+
+```
+
+---
+
+### 2. `requirements-dev.txt` namunasi
+
+```text
+pytest
+pytest-cov
+ruff
+
+```
+
+---
+
+### 3. `runtime` va `test` bosqichlarini alohida build qilish
+
+```bash
+# 1. Production (runtime) image — ichida pytest va ruff yo'q
+docker build --target runtime -t rankvault:prod .
+
+# 2. Test image — pytest va ruff o'rnatilgan
+docker build --target test -t rankvault:test .
+
+# 3. runtime image'da ruff bor-yo'qligini tekshirish (xato qaytarishi kerak)
+docker run --rm rankvault:prod ruff --version
+
+# 4. test image'da linter va pytest ishga tushirish
+docker run --rm rankvault:test ruff check .
+docker run --rm rankvault:test pytest
+
+```Bu fikr-mulohaza juda aniq: barcha kod va test fayllarini `README.md` ichida emas, balki haqiqiy katalog va fayl yo‘llariga (`app/ranking.py`, `app/routes.py`, `tests/test_ranking.py` va boshqalar) ajratib, repository’ga `commit` va `push` qilish kerak.
+
+Quyida **RankVault** repository’siga to‘g‘ridan-to‘g‘ri joylashtirish uchun tayyor fayllar tuzilmasi va mazmuni keltirilgan.
+
+---
+
+### 1. Tavsiya etiladigan repository tuzilmasi
+
+```text
+rankvault/
+├── app/
+│   ├── __init__.py
+│   ├── models.py
+│   ├── ranking.py
+│   └── routes.py
+├── tests/
+│   ├── conftest.py
+│   └── test_ranking.py
+├── pytest.ini
+├── requirements.txt
+└── README.md
+
+```
+
+---
+
+### 2. Asosiy kod fayllari
+
+#### `app/ranking.py`
+
+Kamayish tartibida saralangan ballar ro‘yxatidan `O(log n)` binary search orqali eng birinchi (`1`-indeksli) o‘rinni topuvchi funksiya:
+
+```python
+from collections.abc import Sequence
+
+
+def find_rank_by_points(sorted_points: Sequence[int], target_points: int) -> int | None:
+    """Return the highest (first, 1-based) rank for target_points in descending points."""
+    low = 0
+    high = len(sorted_points) - 1
+    best_index: int | None = None
+
+    while low <= high:
+        mid = low + (high - low) // 2
+        mid_points = sorted_points[mid]
+
+        if mid_points == target_points:
+            best_index = mid
+            high = mid - 1
+        elif mid_points < target_points:
+            high = mid - 1
+        else:
+            low = mid + 1
+
+    return best_index + 1 if best_index is not None else None
+
+```
+
+#### `app/routes.py`
+
+`find_rank_by_points()` dan foydalanuvchi `GET /rank/<int:user_id>` endpoint’i:
+
+```python
+from flask import Blueprint, jsonify
+from .models import Score, db
+from .ranking import find_rank_by_points
+
+scores_bp = Blueprint("scores", __name__)
+
+
+@scores_bp.get("/rank/<int:user_id>")
+def get_rank_by_user_id(user_id: int):
+    target_score = db.session.get(Score, user_id)
+    if target_score is None:
+        return jsonify({"error": "user not found"}), 404
+
+    ordered_scores = Score.query.order_by(Score.points.desc(), Score.id.asc()).all()
+    sorted_points = [item.points for item in ordered_scores]
+
+    rank = find_rank_by_points(sorted_points, target_score.points)
+    if rank is None:
+        return jsonify({"error": "rank not found"}), 404
+
+    return (
+        jsonify(
+            {
+                "user_id": target_score.id,
+                "player": target_score.player,
+                "points": target_score.points,
+                "rank": rank,
+            }
+        ),
+        200,
+    )
+
+```
+
+---
+
+### 3. Test fayllari va `pytest` sozlamasi
+
+#### `tests/test_ranking.py`
+
+Bo‘sh ro‘yxat, bitta elementli ro‘yxat (topilgan va topilmagan), o‘rtadagi element, takroriy ballar va `GET /rank/<user_id>` endpoint’i uchun alohida testlar:
+
+```python
+from app.ranking import find_rank_by_points
+
+
+def test_find_rank_by_points_empty_list():
+    assert find_rank_by_points([], 100) is None
+
+
+def test_find_rank_by_points_single_element_found():
+    assert find_rank_by_points([250], 250) == 1
+
+
+def test_find_rank_by_points_single_element_not_found():
+    assert find_rank_by_points([250], 999) is None
+
+
+def test_find_rank_by_points_middle_element():
+    points = [900, 700, 500, 300, 100]
+    assert find_rank_by_points(points, 500) == 3
+
+
+def test_find_rank_by_points_duplicate_scores_returns_first_rank():
+    points = [900, 500, 500, 500, 200]
+    assert find_rank_by_points(points, 500) == 2
+
+
+def test_get_rank_by_user_id_endpoint(client):
+    client.post("/scores", json={"player": "ali", "points": 800})
+    malika = client.post("/scores", json={"player": "malika", "points": 500}).get_json()
+    client.post("/scores", json={"player": "jasur", "points": 200})
+
+    res = client.get(f"/rank/{malika['id']}")
+    assert res.status_code == 200
+    assert res.get_json() == {
+        "user_id": malika["id"],
+        "player": "malika",
+        "points": 500,
+        "rank": 2,
+    }
+
+
+def test_get_rank_by_user_id_tied_points_returns_highest_rank(client):
+    client.post("/scores", json={"player": "sardor", "points": 900})
+    first_tied = client.post("/scores", json={"player": "ali", "points": 500}).get_json()
+    second_tied = client.post("/scores", json={"player": "malika", "points": 500}).get_json()
+
+    res_first = client.get(f"/rank/{first_tied['id']}")
+    res_second = client.get(f"/rank/{second_tied['id']}")
+
+    assert res_first.status_code == 200
+    assert res_second.status_code == 200
+    assert res_first.get_json()["rank"] == 2
+    assert res_second.get_json()["rank"] == 2
+
+
+def test_get_rank_by_user_id_not_found_returns_404(client):
+    res = client.get("/rank/999999")
+    assert res.status_code == 404
+    assert res.get_json() == {"error": "user not found"}
+
+```
+
+#### `pytest.ini`
+
+```ini
+[pytest]
+testpaths = tests
+python_files = test_*.py
+python_functions = test_*
+addopts = -v --cov=app --cov-report=term-missing --cov-fail-under=90
+
+```
+
+---
+
+### 4. Repository’ga joylash va tekshirish buyruqlari
+
+```bash
+git status
+pytest --cov=app --cov-report=term-missing
+git add app/ tests/ pytest.ini
+git commit -m "feat: add binary search ranking, /rank endpoint, and unit tests"
+git push
+
+```**RankVault** loyihasining to‘liq repository tuzilmasi va har bir fayl/katalogning asosiy vazifasi.
+
+---
+
+### 1. Repository fayllar ro‘yxati
+
+```text
+rankvault/
+├── .github/
+│   └── workflows/
+│       └── ci.yml
+├── app/
+│   ├── __init__.py
+│   ├── models.py
+│   ├── ranking.py
+│   ├── routes.py
+│   └── serializers.py
+├── docker/
+│   └── init-test-db.sql
+├── migrations/
+│   ├── env.py
+│   ├── script.py.mako
+│   └── versions/
+├── tests/
+│   ├── conftest.py
+│   ├── test_health.py
+│   ├── test_leaderboard.py
+│   ├── test_ranking.py
+│   └── test_scores.py
+├── .dockerignore
+├── .gitignore
+├── Dockerfile
+├── docker-compose.yml
+├── pyproject.toml
+├── pytest.ini
+├── README.md
+├── requirements-dev.txt
+└── requirements.txt
+
+```
+
+---
+
+### 2. Fayllarning qisqa vazifalari
+
+| Fayl yoki katalog | Vazifasi |
+| --- | --- |
+| `.github/workflows/ci.yml` | GitHub Actions CI: `ruff` linter, `rankvault_test` bazasida `pytest --cov-fail-under=90`, Docker build va `/health` smoke-test. |
+| `app/__init__.py` | Flask ilovasini yaratadi (`create_app`), SQLAlchemy va Flask-Migrate ni ulaydi, blueprint’larni ro‘yxatga oladi. |
+| `app/models.py` | SQLAlchemy `Score` modelini (`id`, `player`, `points`, `created_at`) belgilaydi. |
+| `app/ranking.py` | Saralangan ballardan `O(log n)` binary search (`find_rank_by_points`) va dense rank / qo‘shni o‘rinlar logikasini bajaradi. |
+| `app/routes.py` | REST endpoint’larni (`POST /scores`, `GET /scores`, `PUT /scores/<id>`, `PATCH /scores/<id>`, `GET /leaderboard`, `GET /leaderboard/<player>`, `GET /rank/<user_id>`, `GET /health`) taqdim etadi. |
+| `app/serializers.py` | `Score` obyektlarini JSON’ga (jumladan `created_at` ISO 8601 formatda) o‘tkazadi. |
+| `migrations/` | Alembic (`Flask-Migrate`) skriptlari va baza sxemasi versiyalari (`versions/`). |
+| `docker/init-test-db.sql` | PostgreSQL birinchi ishga tushganda `rankvault_test` bazasini avtomatik yaratadi. |
+| `tests/conftest.py` | Test ilovasi, `upgrade()` migratsiyasi, `client` va testlar orasida jadvallarni tozalovchi `clean_tables` fixture’larni beradi. |
+| `tests/test_health.py` | `GET /health` uchun `200 OK` va baza uzilganda `503 Service Unavailable` testlari. |
+| `tests/test_scores.py` | CRUD, atomic upsert, pagination (`limit`, `offset`), `409 Conflict` va `created_at` testlari. |
+| `tests/test_leaderboard.py` | Reyting jadvali (`?limit=N`), dense rank va qo‘shnilar (`above`, `below`, `?window=N`) testlari. |
+| `tests/test_ranking.py` | `find_rank_by_points()` chekka holatlari, takroriy ballar tie-breaking va `GET /rank/<user_id>` testlari. |
+| `Dockerfile` | `builder`, `runtime` (non-root `rankvault`, Gunicorn, `db upgrade`) va `test` bosqichli Docker image. |
+| `docker-compose.yml` | PostgreSQL 16 (`db`), Flask/Gunicorn (`api`) va test muhitini birlashtiradi. |
+| `requirements.txt` & `requirements-dev.txt` | Asosiy (`Flask`, `Flask-SQLAlchemy`, `Flask-Migrate`, `psycopg`, `gunicorn`) va dev/test (`pytest`, `pytest-cov`, `ruff`) paketlar. |
+| `pyproject.toml` & `pytest.ini` | `ruff` qoidalari va `pytest` qoplama (`--cov-fail-under=90`) sozlamalari. |
+| `.dockerignore` & `.gitignore` | Docker build va Git’ga kirmasligi kerak bo‘lgan fayl/kesh naqshlari. |
+| `README.md` | Loyiha tavsifi, ishga tushirish va endpoint’lar bo‘yicha qisqa hujjat. |
